@@ -12,6 +12,7 @@ import {
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
 import {
+  ElicitRequestSchema,
   ResourceListChangedNotificationSchema,
   ToolListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
@@ -21,12 +22,17 @@ import type {
   Response as UndiciResponse,
   Dispatcher,
 } from 'undici';
+import type {
+  ClientCapabilities,
+  ElicitRequestFormParams,
+} from '@modelcontextprotocol/sdk/types.js';
+import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { ClientCapabilities } from '@modelcontextprotocol/sdk/types.js';
 import type { TMCPAppOperationLimits } from 'librechat-data-provider';
 import type { MCPClientCapabilityProfile } from './capabilities';
 import type { MCPRequestScopeRunner } from './signal';
 import type { MCPOAuthTokens } from './oauth/types';
+import type { MCPElicitor } from './elicitation';
 import type { CycleState } from './cycles';
 import type * as t from './types';
 import {
@@ -67,6 +73,7 @@ import { getTunnelOptions } from '~/utils/proxy';
 import { isAddressAllowed } from '~/auth/domain';
 import { awaitOboOperation } from './oauth/obo';
 import { withTimeout } from '~/utils/promise';
+import { MCPToolCalls } from './elicitation';
 import { RESOURCE_MIME_TYPE } from './apps';
 import { mcpConfig } from './mcpConfig';
 
@@ -1149,6 +1156,7 @@ export class MCPConnection extends EventEmitter {
   private readonly requestAuthorization: { error?: unknown; closed: boolean } = { closed: false };
   private readonly pendingRequests = new Set<Promise<unknown>>();
   private readonly sdkRequestScopes = new Map<string | number, MCPRequestScopeRunner>();
+  private readonly toolCalls: MCPToolCalls;
   private oauthRequired = false;
   private oauthRecovery = false;
   private readonly useSSRFProtection: boolean;
@@ -1317,6 +1325,7 @@ export class MCPConnection extends EventEmitter {
     this.resolveRequestHeaders = params.resolveRequestHeaders;
     if (this.resolveRequestHeaders) this.requestAuthorizationController = new AbortController();
     this.serverName = params.serverName;
+    this.toolCalls = new MCPToolCalls(params.serverName);
     this.capabilityProfile = params.capabilityProfile ?? STANDARD_MCP_CAPABILITY_PROFILE;
     this.operationLimits = params.operationLimits;
     this.userId = params.userId;
@@ -1333,10 +1342,12 @@ export class MCPConnection extends EventEmitter {
     if (params.oauthTokens) {
       this.oauthTokens = params.oauthTokens;
     }
-    const capabilities: ClientCapabilities =
-      this.capabilityProfile === MCP_APPS_CAPABILITY_PROFILE
-        ? { extensions: { [MCP_UI_EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } }
-        : {};
+    const capabilities: ClientCapabilities = {
+      elicitation: { form: {} },
+      ...(this.capabilityProfile === MCP_APPS_CAPABILITY_PROFILE && {
+        extensions: { [MCP_UI_EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } },
+      }),
+    };
     this.client = new Client(
       {
         name: '@librechat/api-client',
@@ -1344,8 +1355,21 @@ export class MCPConnection extends EventEmitter {
       },
       { capabilities },
     );
+    // Only form mode is declared, so the SDK refuses URL requests before they reach the handler.
+    this.client.setRequestHandler(ElicitRequestSchema, (request, extra) =>
+      this.toolCalls.elicit(request.params as ElicitRequestFormParams, extra.signal),
+    );
 
     this.setupEventListeners();
+  }
+
+  /** Runs a `tools/call`; see {@link MCPToolCalls.run}. */
+  runToolCall<T>(
+    elicitor: MCPElicitor | undefined,
+    options: RequestOptions,
+    operation: (options: RequestOptions) => Promise<T>,
+  ): Promise<T> {
+    return this.toolCalls.run(elicitor, options, operation);
   }
 
   /** Optional include/exclude tool filter configured for this server. */
